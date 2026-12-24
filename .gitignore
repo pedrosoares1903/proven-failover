@@ -1,0 +1,20 @@
+# Terraform: working directory, state and saved plans never go to Git.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+
+# Local values can hold IDs and secrets.
+*.tfvars
+.env
+
+# Cluster credentials
+kubeconfig
+*.kubeconfig
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
