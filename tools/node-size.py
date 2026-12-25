@@ -1,46 +1,69 @@
-# Lists the VM sizes that fit both regions: allowed, accepted by AKS and with at least 8 free vCPUs.
+# Shows which VM sizes can be AKS nodes in each region, and why the others cannot.
 import json, re, subprocess
+from concurrent.futures import ThreadPoolExecutor
 
-REGIONS = ["swedencentral", "northeurope"]
-# EUR per hour in North Europe, Linux, no VAT (Azure Retail Prices API, 24 Dec 2026)
-PRICE = {"D2as_v7": 0.0921, "D2s_v3": 0.0975, "D2s_v5": 0.0975, "D2s_v6": 0.1021,
-         "D2ads_v6": 0.1158, "F2as_v7": 0.1386, "F4als_v7": 0.2461}
+REGIONS = ["swedencentral", "northeurope", "norwayeast", "germanywestcentral", "francecentral",
+           "polandcentral", "spaincentral", "italynorth", "uksouth", "switzerlandnorth"]
+DETAIL = ["swedencentral", "spaincentral"]
+NEEDED = 4  # two nodes with 2 vCPUs, or one with 4
+
 
 def az(*args):
     r = subprocess.run(["az", *args, "-o", "json"], capture_output=True, text=True)
-    return json.loads(r.stdout) if r.returncode == 0 else None
+    return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
 
-found = {}
-for region in REGIONS:
-    usage = {u["name"]["value"].lower(): int(u["limit"]) - int(u["currentValue"])
-             for u in az("vm", "list-usage", "-l", region)}
-    aks = az("aks", "list-vm-skus", "-l", region)
-    aks = {s["name"] for s in aks} if aks else None
+
+def scan(region):
+    usage = az("vm", "list-usage", "-l", region)
     # Without --all, az hides the sizes this subscription cannot use in the region.
-    for sku in az("vm", "list-skus", "-l", region, "--resource-type", "virtualMachines"):
-        caps = {c["name"]: c["value"] for c in sku["capabilities"]}
+    skus = az("vm", "list-skus", "-l", region, "--resource-type", "virtualMachines")
+    aks = az("aks", "list-vm-skus", "-l", region)
+    if usage is None or skus is None:
+        return region, None, []
+    left = {u["name"]["value"].lower(): int(u["limit"]) - int(u["currentValue"]) for u in usage}
+    aks = {s["name"] for s in aks} if aks else None
+    rows = []
+    for sku in skus:
+        caps = {c["name"]: c["value"] for c in sku.get("capabilities") or []}
         cpu, mem = int(caps.get("vCPUs", 0)), float(caps.get("MemoryGB", 0))
         name = sku["name"].replace("Standard_", "")
-        if not re.fullmatch(r"[DF]\d+[a-z]*_v\d", name) or cpu not in (2, 4) or mem < 8:
+        # General purpose (D), compute (F) and memory (E) sizes. AKS does not support B in system pools.
+        if not re.fullmatch(r"[DEF]\d+[a-z]*_v\d", name) or cpu not in (2, 4) or mem < 4:
             continue
         if caps.get("CpuArchitectureType", "x64") != "x64":
             continue
-        free = min(usage["cores"], usage.get(sku["family"].lower(), 0))
-        ok_aks = "?" if aks is None else ("sim" if sku["name"] in aks else "nao")
-        found.setdefault(name, {})[region] = (cpu, mem, free, ok_aks)
+        family = left.get(sku["family"].lower())
+        if aks is not None and sku["name"] not in aks:
+            why = "AKS nao aceita"
+        elif family is None:
+            why = "sem quota visivel"
+        elif family < NEEDED:
+            why = f"quota da familia: {family}"
+        elif left["cores"] < NEEDED:
+            why = f"quota da regiao: {left['cores']}"
+        else:
+            why = "SERVE"
+        rows.append((why != "SERVE", mem < 8, cpu, name, mem, family, why))
+    return region, left["cores"], sorted(rows, key=lambda r: r[:4])
 
-rows = []
-for name, by_region in found.items():
-    if len(by_region) < 2:
+
+with ThreadPoolExecutor(4) as pool:
+    results = list(pool.map(scan, REGIONS))
+
+print("== Resumo por regiao")
+for region, cores, rows in results:
+    if cores is None:
+        print(f"{region:<20} nao consegui ler")
         continue
-    cpu, mem = by_region[REGIONS[0]][:2]
-    free = min(v[2] for v in by_region.values())
-    states = {v[3] for v in by_region.values()}
-    ok_aks = "nao" if "nao" in states else "?" if "?" in states else "sim"
-    if free >= 8 and ok_aks != "nao":
-        rows.append((PRICE.get(name, 9), name, cpu, mem, free, ok_aks))
+    fits = [f"{r[3]} ({r[4]:.0f} GB)" for r in rows if r[6] == "SERVE"]
+    more = f" +{len(fits) - 5}" if len(fits) > 5 else ""
+    print(f"{region:<20} quota {cores:<4} {', '.join(fits[:5]) + more if fits else 'nenhum'}")
 
-print(f"{'tamanho':<12}{'vCPU':>5}{'GB':>5}{'livre':>7}{'AKS':>5}{'EUR/h':>9}")
-for price, name, cpu, mem, free, ok_aks in sorted(rows):
-    print(f"{name:<12}{cpu:>5}{mem:>5.0f}{free:>7}{ok_aks:>5}{price if price < 9 else '-':>9}")
-print("\nESCOLHA:", sorted(rows)[0][1] if rows else "nenhum tamanho serve nas duas regioes")
+for region, cores, rows in results:
+    if region not in DETAIL or cores is None:
+        continue
+    print(f"\n== {region}: {len(rows)} tamanhos permitidos na subscricao")
+    for _, _, cpu, name, mem, family, why in rows[:25]:
+        print(f"{name:<13}{cpu} vCPU {mem:>4.0f} GB   {why}")
+    if len(rows) > 25:
+        print(f"... e mais {len(rows) - 25}")
