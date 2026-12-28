@@ -5,8 +5,9 @@ locals {
 
   # One identity per job. Each one accepts a single kind of GitHub token.
   identities = {
-    plan  = "${local.repo}:pull_request"
-    apply = "${local.repo}:environment:azure"
+    plan   = "${local.repo}:pull_request"
+    apply  = "${local.repo}:environment:azure"
+    reaper = "${local.repo}:ref:refs/heads/main" # runs every hour, with nobody there to approve
   }
 }
 
