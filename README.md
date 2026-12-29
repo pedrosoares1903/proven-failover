@@ -2,7 +2,7 @@
 
 A two-region payments platform on Azure that rehearses its own regional failure and measures the recovery.
 
-**Status:** phase 0, foundations. Nothing is deployed yet and no result has been measured.
+**Status:** phase 0 done: the API runs on a local cluster. Nothing runs in Azure yet and no recovery has been measured.
 
 ## The question this repository answers
 

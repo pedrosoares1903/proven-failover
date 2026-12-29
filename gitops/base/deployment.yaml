@@ -24,3 +24,23 @@ spec:
           env:
             - name: REGION
               value: laptop
+
+          # Can this pod take payments? While the answer is no, the Service sends it nothing.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            periodSeconds: 2
+
+          # Is the process alive? After 3 failures in a row, the container is restarted.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+
+          # Before stopping, wait until the Service has stopped sending requests here.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
