@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments-api
+spec:
+  replicas: 2 # how many pods must exist, always
+
+  # Which pods count as mine: the ones with this label.
+  selector:
+    matchLabels:
+      app: payments-api
+
+  # The pod to create whenever one is missing.
+  template:
+    metadata:
+      labels:
+        app: payments-api
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/pedrosoares1903/payments-api:2a12c519b556327afbe7b7bd25cfcf11332f81a2
+          ports:
+            - containerPort: 8080
+          env:
+            - name: REGION
+              value: laptop
