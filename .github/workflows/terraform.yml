@@ -1,0 +1,126 @@
+name: Terraform
+
+on:
+  pull_request:
+    paths: [envs/drill/**, modules/**, .github/workflows/terraform.yml]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to do
+        type: choice
+        options: [apply, destroy]
+      hours:
+        description: How long the session lasts (only for apply)
+        type: choice
+        options: ["2", "4", "8"]
+
+permissions:
+  contents: read
+  id-token: write # lets the job ask GitHub for an OIDC token
+
+env:
+  ARM_USE_OIDC: "true"
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TF_VAR_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  ACTION: ${{ inputs.action || 'apply' }}
+  HOURS: ${{ inputs.hours || '4' }}
+
+defaults:
+  run:
+    shell: bash # stops at the first error, also inside a pipe
+    working-directory: envs/drill
+
+jobs:
+  plan:
+    # Pull requests from forks get no OIDC token, so the job would fail there.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      actions: read # to ask if the reaper is on
+      pull-requests: write # to post the plan as a comment
+    env:
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID_PLAN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.17.1"
+          terraform_wrapper: false
+
+      - name: Nothing is created while the reaper is off
+        if: github.event_name == 'workflow_dispatch' && inputs.action == 'apply'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/reaper.yml" --jq .state)
+          [ "$state" = "active" ] || { echo "::error::the reaper is off ($state)"; exit 1; }
+
+      - name: Format and syntax
+        run: |
+          terraform fmt -check -recursive ../..
+          terraform init -input=false
+          terraform validate
+
+      - name: Plan
+        run: |
+          export TF_VAR_expires_at=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
+          flags=(-input=false -no-color -lock=false) # this identity can only read, and a lock is a write
+          [ "$ACTION" = "apply" ] || flags+=(-destroy)
+          terraform plan "${flags[@]}" | tee plan.txt
+
+          # Comments and run pages are public, and GitHub only hides secrets in the logs.
+          title=$(grep -E '^(Plan:|No changes)' plan.txt || echo "Plan")
+          {
+            echo "### Terraform $ACTION: $title"
+            echo
+            echo '```terraform'
+            sed "s/$ARM_SUBSCRIPTION_ID/***/g" plan.txt | head -c 60000
+            echo
+            echo '```'
+          } > plan.md
+          cat plan.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Show the plan on the pull request
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const mark = '<!-- terraform-plan -->';
+            const body = mark + '\n' + require('fs').readFileSync('envs/drill/plan.md', 'utf8');
+            const pr = { owner: context.repo.owner, repo: context.repo.repo };
+
+            // One comment per pull request: a new commit updates it, so the plan shown is always the last one.
+            const comments = await github.paginate(github.rest.issues.listComments, { ...pr, issue_number: context.issue.number });
+            const old = comments.find((c) => c.user.type === 'Bot' && c.body.startsWith(mark));
+            if (old) {
+              await github.rest.issues.updateComment({ ...pr, comment_id: old.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...pr, issue_number: context.issue.number, body });
+            }
+
+  apply:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: azure # waits here for a human approval, and only accepts main
+    concurrency: terraform-drill # one at a time
+    env:
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID_APPLY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.17.1"
+          terraform_wrapper: false
+
+      - name: Apply or destroy
+        run: |
+          # The clock starts after the approval, not before.
+          export TF_VAR_expires_at=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
+          terraform init -input=false
+          flags=(-input=false -auto-approve)
+          [ "$ACTION" = "apply" ] || flags+=(-destroy)
+          terraform apply "${flags[@]}"
