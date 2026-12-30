@@ -34,3 +34,12 @@ resource "azuread_application_federated_identity_credential" "github" {
   issuer         = "https://token.actions.githubusercontent.com"
   subject        = each.value
 }
+
+# The plan identity is also used from main, to show the plan before someone approves it. It still can only read.
+resource "azuread_application_federated_identity_credential" "plan_on_main" {
+  application_id = azuread_application.pipeline["plan"].id
+  display_name   = "github-plan-on-main"
+  audiences      = ["api://AzureADTokenExchange"]
+  issuer         = "https://token.actions.githubusercontent.com"
+  subject        = "${local.repo}:ref:refs/heads/main"
+}
